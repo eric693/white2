@@ -271,6 +271,25 @@ function checkinState(gid, uid) {
   return row;
 }
 
+// ---- 簽到轉盤 ----
+// 轉盤決定「基本簽到金（基礎＋房屋加碼）」的倍率；連續加碼與滿一週加碼照舊。
+// 機率配成期望值剛好 1.00 倍（0.5×55％＋1×28％＋2×12％＋3×3.5％＋5×1％＋10×0.5％＝100％），
+// 長期平均發放量跟改版前一樣，只是每天多了一點運氣成分，不會造成星幣通膨。
+const CHECKIN_WHEEL = [
+  { mul: 0.5, weight: 55,  emoji: '🍂', label: '0.5 倍' },
+  { mul: 1,   weight: 28,  emoji: '🍀', label: '1 倍' },
+  { mul: 2,   weight: 12,  emoji: '✨', label: '2 倍' },
+  { mul: 3,   weight: 3.5, emoji: '🌟', label: '3 倍' },
+  { mul: 5,   weight: 1,   emoji: '💎', label: '5 倍' },
+  { mul: 10,  weight: 0.5, emoji: '👑', label: '10 倍・頭獎' }
+];
+function spinCheckinWheel() {
+  const total = CHECKIN_WHEEL.reduce((a, s) => a + s.weight, 0);
+  let r = Math.random() * total;
+  for (const s of CHECKIN_WHEEL) { if ((r -= s.weight) < 0) return s; }
+  return CHECKIN_WHEEL[0];
+}
+
 function doCheckin(gid, uid, uname) {
   const c = hcfg(gid);
   if (!c.checkin_enabled) return { error: '目前沒有開放簽到。' };
@@ -285,7 +304,11 @@ function doCheckin(gid, uid, uname) {
   const home = homeOf(gid, uid, uname);
   const streakBonus = Math.min(streak, c.checkin_max || 7) * (c.checkin_streak || 0);
   const homeBonus = Math.floor((c.checkin_base || 0) * home.level * (c.checkin_home_pct || 0) / 100);
-  let coins = (c.checkin_base || 0) + streakBonus + homeBonus;
+  // 轉盤只轉「基本簽到金」：連續加碼是獎勵每天回來，不該被運氣吃掉
+  const wheel = spinCheckinWheel();
+  const basePart = (c.checkin_base || 0) + homeBonus;
+  const wheelCoins = Math.max(1, Math.floor(basePart * wheel.mul));
+  let coins = wheelCoins + streakBonus;
 
   // 本週七天全簽 → 額外獎勵
   const bit = 1 << dayIndex(today);
@@ -294,14 +317,15 @@ function doCheckin(gid, uid, uname) {
   if (full) coins += (c.checkin_week || 0);
 
   db.transaction(() => {
-    addCoins(gid, uid, uname, coins, '每日簽到', full ? '滿一週加碼' : '');
+    addCoins(gid, uid, uname, coins, '每日簽到', `轉盤 ${wheel.label}` + (full ? '｜滿一週加碼' : ''));
     db.prepare(`UPDATE home_checkin SET last_day=?, streak=?, best=MAX(best,?), total=total+1, week_mask=?
                 WHERE guild_id=? AND user_id=?`).run(today, streak, streak, mask, gid, uid);
   })();
   // 限定日期稱號（週年紀念這種）：只有「那一天真的來簽到」的人拿得到
   let eventTitles = [];
   try { eventTitles = require('./dex').grantEventTitles(gid, uid, uname, today); } catch { /* 紀念稱號壞掉不該擋住簽到 */ }
-  return { coins, streak, base: c.checkin_base || 0, streakBonus, homeBonus, full, weekBonus: full ? (c.checkin_week || 0) : 0, mask, home, eventTitles };
+  return { coins, streak, base: c.checkin_base || 0, streakBonus, homeBonus, full, weekBonus: full ? (c.checkin_week || 0) : 0, mask, home, eventTitles,
+    wheel, basePart, wheelCoins };
 }
 
 /** 簽到面板：畫出本週七格，跟你們要的「週一~週日打勾」一樣 */
@@ -321,22 +345,23 @@ function checkinPanel(gid, uid, uname) {
 
   const home = homeOf(gid, uid, uname);
   const nextStreak = row.last_day === localToday(new Date(Date.now() - 86400000)) ? row.streak + 1 : 1;
-  const preview = (c.checkin_base || 0)
-    + Math.min(nextStreak, c.checkin_max || 7) * (c.checkin_streak || 0)
-    + Math.floor((c.checkin_base || 0) * home.level * (c.checkin_home_pct || 0) / 100);
+  const basePart = (c.checkin_base || 0) + Math.floor((c.checkin_base || 0) * home.level * (c.checkin_home_pct || 0) / 100);
+  const streakPart = Math.min(nextStreak, c.checkin_max || 7) * (c.checkin_streak || 0);
 
   const embed = new EmbedBuilder().setColor(brandColor()).setTitle('📅 小屋簽到')
-    .setDescription(`每天回小屋簽到領 ${gc.currency_name || '星幣'}。**連續簽到加碼，斷一天就從頭**；房子蓋越大，簽到領越多。\n\n${week}`)
+    .setDescription(`每天回小屋簽到**轉一次轉盤** 🎡，轉到幾倍就領幾倍的基本簽到金。\n**連續簽到加碼，斷一天就從頭**；房子蓋越大，基本簽到金越多。\n\n${week}`)
     .addFields(
       { name: '目前連續', value: `${row.streak} 天（最佳 ${row.best} 天）`, inline: true },
       { name: '累計簽到', value: `${row.total} 次`, inline: true },
-      { name: done ? '今天已簽到' : '今天可領', value: done ? '明天再來' : money(gc, preview), inline: true })
+      { name: done ? '今天已簽到' : '今天可領', value: done ? '明天再來'
+        : `${money(gc, basePart)} × 轉盤倍率\n＋連續加碼 ${streakPart.toLocaleString('en-US')}`, inline: true },
+      { name: '🎡 轉盤', value: CHECKIN_WHEEL.map(w => `${w.emoji}${w.label} ${w.weight}%`).join('　') })
     .setFooter({ text: `一週七天全簽再送 ${(c.checkin_week || 0).toLocaleString('en-US')}｜房屋每階 +${c.checkin_home_pct}%` });
 
   return {
     embeds: [embed],
     components: [NAV('home'), new ActionRowBuilder().addComponents(
-      new ButtonBuilder().setCustomId('homecheck').setLabel(done ? '今天已簽到' : '📅 簽到領獎')
+      new ButtonBuilder().setCustomId('homecheck').setLabel(done ? '今天已簽到' : '🎡 簽到轉轉盤')
         .setStyle(done ? ButtonStyle.Secondary : ButtonStyle.Success).setDisabled(done))]
   };
 }
@@ -500,19 +525,31 @@ function init(client) {
         if (out.error) return i.reply({ content: out.error, flags: MessageFlags.Ephemeral }).catch(() => {});
         const gc = gcfg(gid);
         await i.update(checkinPanel(gid, uid, uname)).catch(() => {});
-        return i.followUp({
-          content: `📅 簽到成功！領到 **${money(gc, out.coins)}**\n`
-            + `　基礎 ${out.base.toLocaleString('en-US')}`
-            + `　連續 ${out.streak} 天 +${out.streakBonus.toLocaleString('en-US')}`
-            + `　房屋 Lv.${out.home.level} +${out.homeBonus.toLocaleString('en-US')}`
+        // 錢在 doCheckin 裡已經發好了，動畫只是表演：中途哪一格編輯失敗都不影響結果
+        const spin = await i.followUp({ content: '🎡 **轉盤轉動中…**', flags: MessageFlags.Ephemeral }).catch(() => null);
+        if (spin) {
+          const frames = [...CHECKIN_WHEEL].sort(() => Math.random() - 0.5).slice(0, 4);
+          for (const f of frames) {
+            await new Promise(r => setTimeout(r, 450));
+            await i.webhook.editMessage(spin, { content: `🎡 **轉盤轉動中…**　${f.emoji} ${f.label}` }).catch(() => {});
+          }
+          await new Promise(r => setTimeout(r, 500));
+        }
+        const big = out.wheel.mul >= 5 ? '🎉🎉 ' : out.wheel.mul >= 2 ? '🎉 ' : '';
+        const result = {
+          content: `${big}🎡 轉到 **${out.wheel.emoji} ${out.wheel.label}**！簽到領到 **${money(gc, out.coins)}**\n`
+            + `　基本簽到金 ${out.basePart.toLocaleString('en-US')} × ${out.wheel.mul} ＝ ${out.wheelCoins.toLocaleString('en-US')}`
+            + `（基礎 ${out.base.toLocaleString('en-US')}＋房屋 Lv.${out.home.level} +${out.homeBonus.toLocaleString('en-US')}）`
+            + `\n　連續 ${out.streak} 天 +${out.streakBonus.toLocaleString('en-US')}`
             + (out.full ? `\n🎉 本週七天全勤！額外 +${out.weekBonus.toLocaleString('en-US')}` : '')
             + ((out.eventTitles || []).length
               ? '\n' + out.eventTitles.map(t => `🎁 限定稱號到手：**${t.emoji || '🏅'}${t.name}**（只有今天簽到才有）`
                 + (t.reward_coins > 0 ? `，另外送 ${t.reward_coins.toLocaleString('en-US')}` : '')).join('\n')
                 + '\n　去 `/成就` 裝備起來。'
-              : ''),
-          flags: MessageFlags.Ephemeral
-        }).catch(() => {});
+              : '')
+        };
+        if (spin) return i.webhook.editMessage(spin, result).catch(() => i.followUp({ ...result, flags: MessageFlags.Ephemeral }).catch(() => {}));
+        return i.followUp({ ...result, flags: MessageFlags.Ephemeral }).catch(() => {});
       }
 
       // 用金幣硬升（材料折現，天價）——先問一次，避免手滑噴掉幾千萬
