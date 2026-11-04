@@ -698,6 +698,10 @@ function workCountToday(gid, uid) {
  */
 async function runDaily(gid, mode = 'daily') {
   const day = today();
+  // 這一輪已經處理過的「玩家＋區域」。整區照顧類能力（農地照顧、牧場照顧…）不看角色等級，
+  // 就是把那一區整個做一遍 —— 同一位玩家有 20 幾位同能力的角色時，以前每一位都重做一次，
+  // 第一位做完後面全是白工（一位玩家每 5 分鐘重跑 100 多次整區、佔住資料庫十幾秒）。
+  const doneThisRound = new Set();
   const rows = db.prepare(
     `SELECT p.*, r.name AS role_name, a.level, w.username AS user_name
        FROM home_partners p
@@ -719,6 +723,12 @@ async function runDaily(gid, mode = 'daily') {
       if (mode === 'hourly' ? !isHourly : isHourly) return;   // 只跑這一輪該跑的
       // 已經派在同一區＝等一下工作區域那段會跑完整流程，這裡跳過免得做兩次
       if (mode === 'hourly' && p.work_area && FULL_AREA_OF_CODE[skill.code] === p.work_area) return;
+      // 同一位玩家同一區這一輪已經做過了，就不再重做（整區類以區域為單位，其餘以能力為單位）
+      if (mode === 'hourly' && HOURLY_SKILLS.has(skill.code)) {
+        const key = `${p.user_id}:${FULL_AREA_OF_CODE[skill.code] || skill.code}`;
+        if (doneThisRound.has(key)) return;
+        doneThisRound.add(key);
+      }
       // 每日配給類要記 last_run 免得同一天重複領；收成類本身就自帶上限，不用擋
       if (mode === 'daily') {
         db.prepare('UPDATE home_partners SET last_run=? WHERE guild_id=? AND user_id=? AND role_id=?')
@@ -761,6 +771,10 @@ async function runDaily(gid, mode = 'daily') {
           }
           return;
         }
+        // 能力那一段這一輪已經把這一區整個做過了（同一位玩家另一位角色的整區照顧）
+        const areaKey = `${p.user_id}:${p.work_area}`;
+        if (doneThisRound.has(areaKey)) return;
+        doneThisRound.add(areaKey);
         const lines = runArea(gid, p.user_id, p.user_name || '', p.work_area);
         if (lines.length) {
           const job = (WORK_AREAS[p.work_area] || {}).name || p.work_area;
