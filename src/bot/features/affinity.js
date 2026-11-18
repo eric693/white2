@@ -260,9 +260,9 @@ function pickPartner(gid, uid) {
   const need = Math.max(0, hcfg(gid).partner_level ?? 6);
   const rows = db.prepare(
     `SELECT a.role_id, a.level, r.name FROM affinity a JOIN wheel_roles r ON r.id=a.role_id
-      WHERE a.guild_id=? AND a.user_id=? AND a.level >= ? AND r.enabled=1 AND r.stroll_ok=1
+      WHERE a.guild_id=? AND a.user_id=? AND a.level >= ? AND r.enabled=1 AND r.partner_ok=1
         AND a.role_id NOT IN (SELECT role_id FROM home_partners WHERE guild_id=? AND user_id=?)`)
-    .all(gid, uid, need, gid, uid);
+    .all(gid, uid, need, gid, uid);   // 跟 partnerCandidates 一樣看「可同居名單」（partner_ok），不是逛街名單
   if (!rows.length) return null;
   // 好感度越高越容易被抽到，但不是保證 —— 保留一點「他自己也有想法」的隨機性
   const weighted = rows.map(r => ({ r, w: Math.max(1, r.level - need + 1) }));
@@ -445,7 +445,18 @@ function partnerPanel(gid, uid, uname) {
       new ButtonBuilder().setCustomId('partnerlog').setLabel(`📒 同居明細${doneToday ? `（今天 ${doneToday} 筆）` : ''}`).setStyle(ButtonStyle.Secondary)));
   }
   const cands = partnerCandidates(gid, uid);
-  const full = slots <= 0;   // 沒有數量上限了，只剩「房屋等級不夠」這一種不能邀請的情況
+  const full = slots <= 0;
+  // 沒有可邀請的對象時要講清楚卡在哪一關，不然玩家只看到「沒有選單」，會以為同居壞掉了
+  // （2026-11：兩個伺服器開了同居開關，但「可同居角色」一位都沒勾，玩家一直回報不能同居）
+  if (!cands.length) {
+    const okRoles = db.prepare('SELECT COUNT(*) n FROM wheel_roles WHERE guild_id=? AND enabled=1 AND partner_ok=1').get(gid).n;
+    const why = !okRoles
+      ? '這個伺服器**還沒有開放任何可同居的角色**，請等管理員在後台「小屋與成就 → 可同居角色」勾選。'
+      : (full || !def || !def.visit_ok)
+        ? `你的家園要先升到 **Lv.${need}**（你現在 Lv.${home.level}）。`
+        : `目前還沒有「可同居」的角色好感度達到 **${levelName(gid, need)}（Lv.${need}）**，先去 \`/送禮\`、🛍️ 逛街把關係養起來。`;
+    e.addFields({ name: '還不能邀請新的同居對象', value: why });
+  }   // 沒有數量上限了，只剩「房屋等級不夠」這一種不能邀請的情況
   if (!full && cands.length && def && def.visit_ok) {
     const { skillPreview } = require('./partnerskills');
     rows.push(...selectRows('partnerpick', cands.map(x => ({

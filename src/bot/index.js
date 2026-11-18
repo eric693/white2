@@ -398,7 +398,10 @@ if (process.env.INTERACTION_TRACE === '1') {
                 throw err;
               }
             }
-            if (calls.length > 1) {
+            // 先 update／reply 再 followUp、editReply 是正常用法，不算重複；
+            // 只有「第二次確認互動」（又 reply／update／defer／showModal）才會在 Discord 那邊真的失敗
+            const ACK = /^(reply|update|deferReply|deferUpdate|showModal)@/;
+            if (calls.length > 1 && ACK.test(calls[calls.length - 1]) && calls.slice(0, -1).some(c => ACK.test(c))) {
               require('../db').logError(i.guildId || '', '互動重複回應：',
                 `${i.isChatInputCommand?.() ? '/' + i.commandName : i.customId}｜第 ${calls.length} 次：${calls.join('  ←  ')}`);
             }

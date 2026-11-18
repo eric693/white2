@@ -42,6 +42,7 @@ App.page('home', {
       ['affinity', '💕 好感度'], ['giftpref', '🎁 角色喜好'], ['partner', '💞 同居能力'], ['roleskill', '🎭 角色能力'], ['stroll', '🛍️ 逛街角色'], ['strollev', '🎲 逛街事件'], ['partnerroles', '🏠 可同居角色'], ['partnerlog', '📒 同居明細'], ['players', '👥 玩家現況']
     ];
     let tab = sessionStorage.getItem('w2_home_tab') || 'config';
+    let openAddRole = false;   // 從「逛街角色」按「＋ 新增角色」→ 切到「可同居角色」後自動打開新增視窗
     if (!TABS.some(t => t[0] === tab)) tab = 'config';
 
     const shell = () => {
@@ -854,6 +855,8 @@ App.page('home', {
           UI.ok('已排除'); draw();
         };
         bindRoleToggles(body);
+        const addBtn = body.querySelector('#paddrole');
+        if (addBtn) addBtn.onclick = () => { openAddRole = true; el.querySelector('[data-tab="partnerroles"]')?.click(); };
         return;
       }
 
@@ -958,10 +961,12 @@ App.page('home', {
             <div class="hint" style="margin-bottom:10px">
               轉盤與同居已經完全分開：轉盤可以放其他創作者的角色，但<b>抽到不會自動變成同居對象</b>。
               誰能被娶回家由這裡決定。目前 <b>${onCount}</b> 位角色可同居。<br>
+              ${onCount ? '' : '<span style="color:#d33;font-weight:700">⚠️ 目前沒有任何角色可同居 —— 就算上面開了「開放同居」，玩家也邀請不到任何人。請在下方勾選，或用「整個作者開放」。</span><br>'}
               <b>沒有買「角色轉盤」的伺服器也能用</b>：直接在這裡「＋ 新增角色」建自己的角色庫，
               好感度、送禮、逛街、同居都吃這份名單，跟轉盤完全無關。<br>
               同居人數沒有上限，改由<b>同居稅</b>倍增累進節制（第 1 位基礎、第 2 位 ×2、第 3 位 ×4…）。
             </div>
+            <div class="toolbar" style="margin-bottom:8px"><button class="btn" id="paddrole">＋ 新增角色</button></div>
             <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:flex-end;margin-bottom:10px">
               <div class="field" style="max-width:220px;margin:0"><label>依作者批次設定</label>
                 <select id="pauthor">${authors.map(a => `<option value="${UI.esc(a)}">${UI.esc(a || '（沒有作者）')}（${roles.filter(r => (r.author || '').trim() === a).length}）</option>`).join('')}</select></div>
@@ -1002,7 +1007,10 @@ App.page('home', {
           H.bindUploads(m.back);
           H.bindCropButtons(m.back);
         };
-        body.querySelector('#paddrole').onclick = () => openRole(null);
+        // 一定要先綁勾選框：以前這行找不到按鈕會直接丟錯，後面的勾選、批次開放全部沒綁上（看起來勾了其實沒存）
+        bind();
+        const addBtn = body.querySelector('#paddrole'); if (addBtn) addBtn.onclick = () => openRole(null);
+        if (openAddRole) { openAddRole = false; openRole(null); }
         const bindRow = () => {
           body.querySelectorAll('[data-pedit]').forEach(b2 => b2.onclick = () =>
             openRole(roles.find(x => x.id == b2.dataset.pedit)));
