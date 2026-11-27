@@ -37,9 +37,11 @@ function init(client) {
   client.on('messageReactionAdd', async (reaction, user) => {
     if (user.bot) return;
     try {
-      if (reaction.partial) await reaction.fetch();
+      // 先用「訊息 id + 表情」查對照表 —— partial 也拿得到這兩個，不必打 API。
+      // 以前是每個頻道的每個表情都先 fetch，機器人看不到的頻道就丟 Missing Access。
       const map = lookup(reaction);
       if (!map) return;
+      if (reaction.partial) await reaction.fetch().catch(() => {});
       const guild = reaction.message.guild;
       if (!guild) return;
       if (!allowed(guild.id, 'reactionroles')) return;      // 訂閱付費牆
@@ -52,9 +54,11 @@ function init(client) {
   client.on('messageReactionRemove', async (reaction, user) => {
     if (user.bot) return;
     try {
-      if (reaction.partial) await reaction.fetch();
+      // 先用「訊息 id + 表情」查對照表 —— partial 也拿得到這兩個，不必打 API。
+      // 以前是每個頻道的每個表情都先 fetch，機器人看不到的頻道就丟 Missing Access。
       const map = lookup(reaction);
       if (!map) return;
+      if (reaction.partial) await reaction.fetch().catch(() => {});
       const guild = reaction.message.guild;
       if (!guild) return;
       const member = await guild.members.fetch(user.id).catch(() => null);
