@@ -11,6 +11,7 @@
 //
 // 為什麼是 setImmediate 而不是 setTimeout(0)：setImmediate 排在 I/O 回呼之後，
 // 剛好讓已經到達的 Discord 封包先被處理完，再回來做下一段。
+const { isMainThread } = require('worker_threads');
 const SLICE_MS = 40;
 // 單一項目做超過這個時間就記一筆：切片只能在項目之間讓步，項目本身太大就是元凶
 const SLOW_ITEM_MS = 400;
@@ -30,7 +31,9 @@ async function eachSlice(items, fn, { slice = SLICE_MS, label = '', describe = n
     // 記一筆才查得出是哪個玩家、哪個區域把機器人卡住。
     const spent = Date.now() - started;
     // 只記有標記的內層迴圈：外層（每台伺服器一項）自己還會再切片，時間長不代表卡住
-    if (spent >= SLOW_ITEM_MS && label) {
+    // 背景執行緒裡不記：那裡慢不會卡住機器人，而且牧場分段之間是故意停 50ms 讓鎖的
+    // （幾萬格的玩家每輪都會「超過 400ms」，一天洗出上千筆沒有意義的紀錄）。
+    if (spent >= SLOW_ITEM_MS && label && isMainThread) {
       try {
         const what = describe ? describe(item) : (typeof item === 'object' ? JSON.stringify(item).slice(0, 120) : String(item));
         require('../db').logError('', '排程單項過久：', `${label || '排程'}｜${what}｜${spent}ms`);

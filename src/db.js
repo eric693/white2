@@ -15,6 +15,28 @@ db.pragma('synchronous = NORMAL');
 // 那一位玩家的那次結算就靜靜地漏掉了。等久一點也比漏掉好。
 db.pragma('busy_timeout = 20000');
 
+// ---- WAL checkpoint 不要落在主執行緒上 ----
+//
+// SQLite 預設「誰的 commit 讓 WAL 超過 1000 頁，誰就順手做 checkpoint」（把 WAL 寫回主檔＋fsync）。
+// 背景執行緒每 5 分鐘的收成結算一次寫幾萬格，WAL 一下子十幾 MB；這時主執行緒只要有任何一筆
+// 小寫入（玩家按個按鈕），就會被抓去做整包 checkpoint —— 實測 16MB 的 WAL 讓一筆 INSERT 從 0ms 變 100ms，
+// 磁碟忙的時候就是錯誤記錄裡那些「event loop 停了 1～3 秒｜正在跑：同居能力收成結算（背景執行緒）」。
+// 所以主執行緒關掉自動 checkpoint，交給背景執行緒（partnerskills-worker.js 每輪跑完做一次，
+// 它自己的連線也保留預設的自動 checkpoint）。
+// 保險：背景執行緒萬一沒在跑（管家停機、執行緒起不來），WAL 會一直長，
+// 主執行緒每分鐘看一次，超過 WAL_SAFETY_BYTES 才自己做。
+const { isMainThread } = require('worker_threads');
+const WAL_SAFETY_BYTES = 128 * 1024 * 1024;
+if (isMainThread) {
+  db.pragma('wal_autocheckpoint = 0');
+  const walFile = path.join(DATA_DIR, 'white2.db-wal');
+  setInterval(() => {
+    try {
+      if (fs.statSync(walFile).size > WAL_SAFETY_BYTES) db.pragma('wal_checkpoint(TRUNCATE)');
+    } catch {}
+  }, 60000).unref();
+}
+
 // ---- 交易一律用 BEGIN IMMEDIATE ----
 //
 // 上面那個 busy_timeout 對「先讀再寫」的交易其實完全沒有效果。

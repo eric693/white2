@@ -27,6 +27,35 @@ const { localToday } = require('../../util/time');
 const today = () => localToday();
 const H = 3600000;
 
+// ---- 長清單防爆 ----
+// 魚缸可以開到上萬格。以前餵魚／買賣／存魚的結果是「一條魚一行」直接 join 進 embed，
+// 超過 Discord 的 description 上限（4096 字）時 EmbedBuilder 會丟
+// 「Received one or more errors」—— 而且是在扣飼料、扣錢的交易已經寫進去之後才丟，
+// 玩家按餵魚只看到失敗，同居角色的魚缸照顧那一輪也整段中斷（撈金被跳過）。
+// 這裡只留放得下的行數，其餘收成「…還有 N 條」。
+function fitLines(lines, budget = 3500) {
+  const out = []; let used = 0;
+  for (let i = 0; i < lines.length; i++) {
+    const add = lines[i].length + (out.length ? 1 : 0);
+    if (used + add > budget) { out.push(`…還有 ${(lines.length - i).toLocaleString('en-US')} 條`); break; }
+    out.push(lines[i]); used += add;
+  }
+  return out.join('\n');
+}
+// 餓死名單：同種魚合併成「🐟名字×數量」，一樣限制長度（也會放進 2000 字上限的一般訊息）
+function fishNames(list, budget = 600) {
+  const count = new Map();
+  for (const f of list) { const k = (f.emoji || '') + f.name; count.set(k, (count.get(k) || 0) + 1); }
+  const parts = [...count].map(([k, n]) => n > 1 ? `${k}×${n}` : k);
+  let s = '';
+  for (let i = 0; i < parts.length; i++) {
+    const next = (s ? s + '、' : '') + parts[i];
+    if (next.length > budget) return `${s}…等 ${(parts.length - i).toLocaleString('en-US')} 種`;
+    s = next;
+  }
+  return s;
+}
+
 // 預設 SSR 魚：[名稱, emoji, 售價, 每日產星幣, 每次飼料費, 說明]
 // 平衡原則：淨收益 ≈ 售價 ÷ 50，也就是天天記得餵、都沒被偷，大約 50 天回本。
 // 魚很貴（最低 3000、最高 20000），產出刻意壓低，不會取代採集與牧場。
@@ -199,7 +228,7 @@ function buyFishMulti(gid, uid, uname, ids) {
   const w = wallet(gid, uid, uname);
   const used = slotsOf(gid, uid).length;
   return { embed: new EmbedBuilder().setColor(brandColor()).setTitle(`🐠 養了 ${bought.length} 條魚`)
-    .setDescription(bought.map(f => `${f.emoji || '🐟'} ${f.name}　每天產 ${money(gc, f.coin_per_day)}`).join('\n') +
+    .setDescription(fitLines(bought.map(f => `${f.emoji || '🐟'} ${f.name}　每天產 ${money(gc, f.coin_per_day)}`)) +
       `\n\n都已附第一份飼料，吃到 <t:${Math.floor(fedUntil / 1000)}:R>。記得定期 \`/餵魚\`、\`/撈金\`。` +
       (skipped.length ? `\n\n⚠️ 沒買到：${skipped.join('、')}` : ''))
     .setFooter({ text: `花了 ${spent.toLocaleString('en-US')}｜魚缸 ${used}/${max} 格｜餘額 ${w.coins.toLocaleString('en-US')} ${gc.currency_name}` }) };
@@ -239,7 +268,7 @@ function depositFish(gid, uid, uname, itemIds) {
   }
   const used = slotsOf(gid, uid).length;
   return { embed: new EmbedBuilder().setColor(brandColor()).setTitle(`🎣 存了 ${done.length} 條釣獲魚`)
-    .setDescription(done.map(f => `${f.emoji || '🐟'} ${f.name}　每天產 ${money(gc, f.coin_per_day)}／飼料 ${f.feed_cost}`).join('\n') +
+    .setDescription(fitLines(done.map(f => `${f.emoji || '🐟'} ${f.name}　每天產 ${money(gc, f.coin_per_day)}／飼料 ${f.feed_cost}`)) +
       `\n\n都已附第一份飼料，吃到 <t:${Math.floor(fedUntil / 1000)}:R>。記得 \`/餵魚\`、\`/撈金\`。` +
       (skipped.length ? `\n\n⚠️ 沒存到：${skipped.join('、')}` : ''))
     .setFooter({ text: `魚缸 ${used}/${max} 格` }) };
@@ -283,7 +312,7 @@ function sellFishMulti(gid, uid, uname, slots) {
   })();
   if (!sold.length) return { error: '這些魚已經不在缸裡了。' };
   return { embed: new EmbedBuilder().setColor(brandColor()).setTitle(`💰 賣了 ${sold.length} 條魚`)
-    .setDescription(sold.join('\n') + `\n\n共回收 ${money(gc, gain)}。`)
+    .setDescription(fitLines(sold) + `\n\n共回收 ${money(gc, gain)}。`)
     .setFooter({ text: `餘額 ${wallet(gid, uid, uname).coins.toLocaleString('en-US')} ${gc.currency_name}` }) };
 }
 
@@ -291,7 +320,7 @@ function sellFishMulti(gid, uid, uname, slots) {
 function feedAll(gid, uid, uname) {
   const c = acfg(gid), gc = gcfg(gid);
   const { slots, died } = accrue(gid, uid);
-  if (!slots.length) return { error: died.length ? `你的魚全都餓死了…（${died.map(f => (f.emoji || '') + f.name).join('、')}）快去 \`/水族商店\` 重新開始。` : '你的魚缸裡還沒有魚，先去 `/水族商店` 買一條。' };
+  if (!slots.length) return { error: died.length ? `你的魚全都餓死了…（${fishNames(died)}）快去 \`/水族商店\` 重新開始。` : '你的魚缸裡還沒有魚，先去 `/水族商店` 買一條。' };
   const now = Date.now();
   const stockCap = now + Math.max(1, c.stock_hours) * H;   // 最多先餵到這個時間，避免一次囤一年
   // 要「整份飼料塞得進上限」才餵，否則錢照收、時間卻被削掉，玩家會覺得被坑
@@ -325,9 +354,9 @@ function feedAll(gid, uid, uname) {
   if (!fedList.length) return { error: `沒有魚飼料、星幣也不夠（最便宜一份要 ${feedable[0].f.feed_cost}）。🍤魚飼料可以「種植飼料草」收成，或用星幣餵。魚餓太久會死掉！` };
   const lines = fedList.map(x => `${x.f.emoji || '🐟'}${x.f.name}（第 ${x.slot + 1} 格）　吃到 <t:${Math.floor(x.until / 1000)}:R>`);
   const embed = new EmbedBuilder().setColor(brandColor()).setTitle('🍤 餵魚完成')
-    .setDescription(lines.join('\n') +
+    .setDescription(fitLines(lines) +
       (skipped ? `\n\n⚠️ 有 ${skipped} 條沒飼料也沒錢餵，餓超過 ${c.starve_hours} 小時就會死掉！` : '') +
-      (died.length ? `\n\n💀 這些魚在你回來之前就餓死了：${died.map(f => (f.emoji || '') + f.name).join('、')}` : ''))
+      (died.length ? `\n\n💀 這些魚在你回來之前就餓死了：${fishNames(died)}` : ''))
     .setFooter({ text: `用了 ${usedFeed} 份飼料｜花 ${spent.toLocaleString('en-US')} 星幣｜剩飼料 ${feedStock}｜餘額 ${coins.toLocaleString('en-US')} ${gc.currency_name}` });
   return { embed };
 }
@@ -346,10 +375,10 @@ function collect(gid, uid, uname) {
     addCoins(gid, uid, uname, total, '魚缸收成', '');
   })();
   if (total <= 0) {
-    return { error: (died.length ? `💀 ${died.map(f => (f.emoji || '') + f.name).join('、')} 餓死了…\n` : '') + '魚缸裡還沒有可以領的星幣，魚兒們還在努力。' };
+    return { error: (died.length ? `💀 ${fishNames(died)} 餓死了…\n` : '') + '魚缸裡還沒有可以領的星幣，魚兒們還在努力。' };
   }
   return { embed: new EmbedBuilder().setColor(brandColor()).setTitle('🪙 撈金成功')
-    .setDescription(`從魚缸領走 **${money(gc, total)}**。` + (died.length ? `\n\n💀 不過 ${died.map(f => (f.emoji || '') + f.name).join('、')} 餓死了…` : ''))
+    .setDescription(`從魚缸領走 **${money(gc, total)}**。` + (died.length ? `\n\n💀 不過 ${fishNames(died)} 餓死了…` : ''))
     .setFooter({ text: `餘額 ${wallet(gid, uid, uname).coins.toLocaleString('en-US')} ${gc.currency_name}` }) };
 }
 
@@ -512,7 +541,7 @@ function init(client) {
         if (aqShown < lines.length) aqDesc += `\n…還有 **${lines.length - aqShown}** 格沒列出來（格子太多，訊息長度有限）。`;
         const embed = new EmbedBuilder().setColor(0x3498db).setTitle(`🐠 ${nameOf(i, target)} 的魚缸`)
           .setDescription(aqDesc +
-            (died.length ? `\n\n💀 **${died.map(f => (f.emoji || '') + f.name).join('、')}** 餓死了…（缸裡的星幣也一起沒了）` : '') +
+            (died.length ? `\n\n💀 **${fishNames(died)}** 餓死了…（缸裡的星幣也一起沒了）` : '') +
             (hungry ? `\n\n⚠️ 有 ${hungry} 條魚餓著，快 \`/餵魚\`！` : '') +
             '\n\n`/餵魚` 買飼料　`/撈金` 領星幣　`/賣魚` 換現金')
           .setFooter({ text: `缸裡未領取 ${total.toLocaleString('en-US')} ${gc.currency_name}（沒領會被 /偷魚）` });

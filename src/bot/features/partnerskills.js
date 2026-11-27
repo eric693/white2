@@ -318,29 +318,49 @@ function collectHatched(gid, uid, uname) {
   const used = db.prepare('SELECT slot FROM ranch_slots WHERE guild_id=? AND user_id=?').all(gid, uid).map(r => r.slot);
   const free = [];
   for (const s of freeSlotList(used, maxSlots)) free.push(s);
-  const lines = [];
+  // 分段領取：以前所有孵好的蛋在「一個」交易裡逐顆處理，孵化室十幾萬格的玩家
+  // 一次要握住寫入鎖將近 5 秒（2026-11-09 實測），秘書與管家主執行緒寫資料庫時只能乾等，
+  // 玩家按什麼都是「應用程式沒有回應」。改成每 HATCH_CHUNK 顆一個短交易、段與段之間讓鎖，
+  // 每段「刪孵化室格＋放進牧場／賣錢入帳」仍在同一個交易裡，不會有領了沒入帳的狀況。
+  const { chunkPause, HATCH_CHUNK } = require('./ranch');
+  const animalCache = new Map();
+  const animalOf = (id) => {
+    if (!animalCache.has(id)) animalCache.set(id, db.prepare('SELECT * FROM ranch_animals WHERE guild_id=? AND id=?').get(gid, id));
+    return animalCache.get(id);
+  };
+  const del = db.prepare('DELETE FROM ranch_incubator WHERE guild_id=? AND user_id=? AND slot=? AND ready_at<=?');
+  const ins = db.prepare('INSERT INTO ranch_slots (guild_id,user_id,slot,animal_id,last_produce_day) VALUES (?,?,?,?,?)');
+  // 訊息依動物合併計數：十幾萬隻一隻一行的話，明細會是幾 MB 的字串
+  const housed = new Map(), soldN = new Map();
+  const bump = (m, a) => { const k = `${a.emoji || '🐾'}${a.name}`; m.set(k, (m.get(k) || 0) + 1); };
   let sold = 0;
-  db.transaction(() => {
-    for (const d of done) {
-      const a = db.prepare('SELECT * FROM ranch_animals WHERE guild_id=? AND id=?').get(gid, d.animal_id);
-      // 刪不到＝這一格已經被玩家自己的 /孵化室 先領走了（排程切片之間玩家插得進來）。
-      // 沒有這道檢查就會照樣再發一隻動物出去。
-      const gone = db.prepare('DELETE FROM ranch_incubator WHERE guild_id=? AND user_id=? AND slot=? AND ready_at<=?')
-        .run(gid, uid, d.slot, now).changes;
-      if (!gone || !a) continue;
-      const slot = free.shift();
-      if (slot === undefined) {
-        // 牧場沒空位 —— 規格要求「可自動賣出」，賣價用動物售價的一半（跟手動賣一致的觀感）
-        sold += Math.max(1, Math.floor(a.price / 2));
-        lines.push(`${a.emoji || '🐾'}${a.name}（牧場滿了→賣掉）`);
-        continue;
+  for (let lo = 0; lo < done.length; lo += HATCH_CHUNK) {
+    if (lo > 0) chunkPause();
+    db.transaction(() => {
+      let chunkSold = 0;
+      for (const d of done.slice(lo, lo + HATCH_CHUNK)) {
+        const a = animalOf(d.animal_id);
+        // 刪不到＝這一格已經被玩家自己的 /孵化室 先領走了（排程切片之間玩家插得進來）。
+        // 沒有這道檢查就會照樣再發一隻動物出去。
+        const gone = del.run(gid, uid, d.slot, now).changes;
+        if (!gone || !a) continue;
+        const slot = free.shift();
+        if (slot === undefined) {
+          // 牧場沒空位 —— 規格要求「可自動賣出」，賣價用動物售價的一半（跟手動賣一致的觀感）
+          chunkSold += Math.max(1, Math.floor(a.price / 2));
+          bump(soldN, a);
+          continue;
+        }
+        ins.run(gid, uid, slot, a.id, '');
+        bump(housed, a);
       }
-      db.prepare('INSERT INTO ranch_slots (guild_id,user_id,slot,animal_id,last_produce_day) VALUES (?,?,?,?,?)')
-        .run(gid, uid, slot, a.id, '');
-      lines.push(`${a.emoji || '🐾'}${a.name}（住進第 ${slot + 1} 格）`);
-    }
-    if (sold > 0) addCoins(gid, uid, uname, sold, '同居能力', '幫你賣掉動物');
-  })();
+      if (chunkSold > 0) addCoins(gid, uid, uname, chunkSold, '同居能力', '幫你賣掉動物');
+      sold += chunkSold;
+    })();
+  }
+  const lines = [];
+  for (const [k, n] of housed) lines.push(`${k}${n > 1 ? ` ×${n.toLocaleString('en-US')}` : ''}（住進牧場）`);
+  for (const [k, n] of soldN) lines.push(`${k}${n > 1 ? ` ×${n.toLocaleString('en-US')}` : ''}（牧場滿了→賣掉）`);
   if (sold > 0) lines.push(`賣出所得 ${sold.toLocaleString('en-US')} 星幣`);
   return lines;
 }
@@ -787,6 +807,41 @@ async function runDaily(gid, mode = 'daily') {
   return out;
 }
 
+// ---- 收成結算的背景執行緒（常駐一條，掛了下一輪重開）----
+let hourlyWorker = null, hourlySeq = 0;
+const HOURLY_WORKER_TIMEOUT_MS = 4 * 60 * 1000;   // 比 5 分鐘一輪短：卡死就砍掉重開，不擋下一輪
+function getHourlyWorker() {
+  if (hourlyWorker) return hourlyWorker;
+  const { Worker } = require('worker_threads');
+  const w = new Worker(require('path').join(__dirname, 'partnerskills-worker.js'));
+  w.unref();
+  const drop = () => { if (hourlyWorker === w) hourlyWorker = null; };
+  w.on('error', (e) => { logError('', '同居收成背景執行緒錯誤：', e && e.message ? e.message : String(e)); drop(); });
+  w.on('exit', drop);
+  hourlyWorker = w;
+  return w;
+}
+/** 在背景執行緒跑完這些伺服器的收成結算。成功回傳 true；執行緒不能用時回傳 false（呼叫端改在主執行緒跑）。 */
+function runHourlyInWorker(gids) {
+  let w;
+  try { w = getHourlyWorker(); } catch (e) { logError('', '同居收成背景執行緒無法啟動：', e.message); return Promise.resolve(false); }
+  const id = ++hourlySeq;
+  return new Promise((resolve) => {
+    const done = (ok) => { clearTimeout(timer); w.off('message', onMsg); w.off('exit', onExit); resolve(ok); };
+    const onMsg = (m) => { if (m && m.id === id) done(true); };
+    // 跑到一半掛掉：已經寫進資料庫的部分都是各自完整的交易，這一輪就算了，不在主執行緒重跑
+    const onExit = () => done(true);
+    const timer = setTimeout(() => {
+      logError('', '同居收成背景執行緒逾時：', `超過 ${HOURLY_WORKER_TIMEOUT_MS / 1000} 秒，已重開`);
+      w.terminate().catch(() => {});
+      done(true);
+    }, HOURLY_WORKER_TIMEOUT_MS);
+    w.on('message', onMsg);
+    w.once('exit', onExit);
+    w.postMessage({ id, gids });
+  });
+}
+
 function init(client) {
   for (const [gid] of client.guilds.cache) {
     try { seedSkills(gid); } catch (e) { logError(gid, '同居能力預設建立失敗：', e.message); }
@@ -832,11 +887,16 @@ function init(client) {
     if (busy) return;          // 上一輪還沒跑完就跳過這一輪，不讓結算疊在一起
     busy = true;
     try {
-      // 伺服器之間也用切片跑：五個伺服器接著跑完一樣是一大段同步工作
-      await runJob('同居能力收成結算', () => eachSlice(activeGuildIds(), async (gid) => {
-        try { await runDaily(gid, 'hourly'); }
-        catch (e) { logError(gid, '同居能力收成結算失敗：', e.message); }
-      }));
+      const gids = activeGuildIds();
+      // 優先丟到背景執行緒跑（見 partnerskills-worker.js）；執行緒起不來或掛掉才退回主執行緒切片跑
+      const viaWorker = await runJob('同居能力收成結算（背景執行緒）', () => runHourlyInWorker(gids));
+      if (!viaWorker) {
+        // 伺服器之間也用切片跑：五個伺服器接著跑完一樣是一大段同步工作
+        await runJob('同居能力收成結算', () => eachSlice(gids, async (gid) => {
+          try { await runDaily(gid, 'hourly'); }
+          catch (e) { logError(gid, '同居能力收成結算失敗：', e.message); }
+        }));
+      }
     } finally { busy = false; }
   }, { timezone: 'Asia/Taipei' });
 

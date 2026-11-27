@@ -33,7 +33,7 @@ const csv = (s) => String(s || '').split(/[\n,]/).map(x => x.trim()).filter(Bool
 const money = (c, n) => `${c.currency_emoji || '🪙'} ${Number(n).toLocaleString('en-US')} ${c.currency_name || '星幣'}`;
 // 台北時區的今天。一律走 util/time，全站同一個時區來源。
 const { localToday } = require('../../util/time');
-const { eachSlice, runJob } = require('../../util/jobs');
+const { eachSlice, runJob, yieldToLoop } = require('../../util/jobs');
 const today = () => localToday();
 const dayDiff = (a, b) => Math.round((Date.parse(b + 'T00:00:00Z') - Date.parse(a + 'T00:00:00Z')) / 86400000);
 
@@ -141,6 +141,23 @@ function intervalMs(a) {
   return mins * 60000;
 }
 // 結算：每單位獨立計時，成熟一單位就 +1（成熟一瓶就能收一瓶，不用等整批）；上限 max_accrue_days 天的量
+// 依 slot 把一位玩家的牧場切成每段 RANCH_CHUNK 格（slot 在主鍵裡，範圍查詢走索引）
+const RANCH_CHUNK = 5000;
+// 段與段之間在背景執行緒裡停一下，讓其他連線（秘書、管家主執行緒）等鎖的寫入插得進來。
+// 只靠分段沒用：SQLite 等鎖是隔 1～100ms 才重試一次，兩段之間只空出幾微秒，對方永遠搶不到。
+// 主執行緒（玩家自己按收成）不停，免得卡住 Discord 互動。
+const { isMainThread } = require('worker_threads');
+const _pauseCell = new Int32Array(new SharedArrayBuffer(4));
+const chunkPause = () => { if (!isMainThread) Atomics.wait(_pauseCell, 0, 0, 50); };
+// 孵化室（放蛋／同居領取）一段處理幾顆：實測 2,000 顆一段的交易約 30～60ms
+const HATCH_CHUNK = 2000;
+function slotChunks(gid, uid) {
+  const r = db.prepare('SELECT MIN(slot) lo, MAX(slot) hi FROM ranch_slots WHERE guild_id=? AND user_id=?').get(gid, uid);
+  if (!r || r.lo === null) return [];
+  const out = [];
+  for (let lo = r.lo; lo <= r.hi; lo += RANCH_CHUNK) out.push([lo, lo + RANCH_CHUNK]);
+  return out;
+}
 function accrue(gid, uid) {
   // 牧場開到十幾萬格時，逐格在 JS 裡算再逐格寫回會把機器人卡住好幾秒
   // （2026-11：一位玩家 156,000 格，同居每 5 分鐘代收一次就卡一次，玩家按 /農地、/種植 都沒反應）。
@@ -154,29 +171,36 @@ function accrue(gid, uid) {
   const pct = Math.max(0, Math.round(facilityBonus(gid, uid, 'ranch').yield || 0));   // 牧場等級 → 每次產出的量變多
   // SELECT 與 UPDATE 包在同一個交易裡：last_produce_ms 是「已經結算到哪一刻」的指標，
   // 兩個行程（管家排程與後台）各自讀到舊指標的話，同一段時間的產量會被加兩次。
-  db.transaction(() => {
+  // 十幾萬格的玩家一句 UPDATE 要握住寫入鎖好幾百毫秒到好幾秒（線上有其他寫入在搶時更久），
+  // 另一隻機器人（秘書）與管家主執行緒要寫資料庫時只能同步乾等 —— 整隻機器人卡住。
+  // 改成依 slot 分段、每段各自一個短交易：每格的產量只看它自己的計時，分段結果與整批完全相同。
+  const kinds = db.prepare('SELECT DISTINCT animal_id FROM ranch_slots WHERE guild_id=? AND user_id=?').all(gid, uid);
+  for (const [lo, hi] of slotChunks(gid, uid)) { chunkPause(); db.transaction(() => {
     // 從沒結算過的格子：計時從現在開始
-    db.prepare('UPDATE ranch_slots SET last_produce_ms=? WHERE guild_id=? AND user_id=? AND (last_produce_ms IS NULL OR last_produce_ms=0)')
-      .run(now, gid, uid);
-    const kinds = db.prepare('SELECT DISTINCT animal_id FROM ranch_slots WHERE guild_id=? AND user_id=?').all(gid, uid);
+    db.prepare('UPDATE ranch_slots SET last_produce_ms=? WHERE guild_id=? AND user_id=? AND slot >= ? AND slot < ? AND (last_produce_ms IS NULL OR last_produce_ms=0)')
+      .run(now, gid, uid, lo, hi);
+    // better-sqlite3 會把 JS 數字當 REAL 綁進去，「/」就變成小數除法，產量會出現 2.8439… 這種小數。
+    // 所以每個值都先 CAST 成整數，確保整條算式都是整數運算。
+    const U = '(CAST(@now AS INTEGER) - CAST(last_produce_ms AS INTEGER)) / CAST(@iv AS INTEGER)';   // 經過幾個產出間隔（整數）
+    const P = '(100 + CAST(@pct AS INTEGER))';
     const upd = db.prepare(`
       UPDATE ranch_slots SET
-        pending = MIN(@cap, pending
-          + (((@now - last_produce_ms) / @iv) * (100 + @pct)) / 100
-          + CASE WHEN (ABS(RANDOM()) % 100) < ((((@now - last_produce_ms) / @iv) * (100 + @pct)) % 100) THEN 1 ELSE 0 END),
+        pending = MIN(CAST(@cap AS INTEGER), CAST(pending AS INTEGER)
+          + (${U}) * ${P} / 100
+          + CASE WHEN (ABS(RANDOM()) % 100) < ((${U}) * ${P}) % 100 THEN 1 ELSE 0 END),
         last_produce_ms = CASE
-          WHEN pending + (((@now - last_produce_ms) / @iv) * (100 + @pct)) / 100 >= @cap THEN @now
-          ELSE last_produce_ms + ((@now - last_produce_ms) / @iv) * @iv END
-      WHERE guild_id = @gid AND user_id = @uid AND animal_id = @aid
-        AND @now - last_produce_ms >= @iv`);
+          WHEN CAST(pending AS INTEGER) + (${U}) * ${P} / 100 >= CAST(@cap AS INTEGER) THEN CAST(@now AS INTEGER)
+          ELSE CAST(last_produce_ms AS INTEGER) + (${U}) * CAST(@iv AS INTEGER) END
+      WHERE guild_id = @gid AND user_id = @uid AND animal_id = @aid AND slot >= @lo AND slot < @hi
+        AND CAST(@now AS INTEGER) - CAST(last_produce_ms AS INTEGER) >= CAST(@iv AS INTEGER)`);
     for (const { animal_id } of kinds) {
       const a = animalById(gid, animal_id);
       if (!a || a.guard_pct > 0) continue;                 // 看門動物不生產
       const iv = Math.max(1, Math.round(applySpeed(intervalMs(a), speed)));
       const cap = Math.max(1, Math.floor(a.produce_per_day * Math.max(1, c.max_accrue_days) * (1 + pct / 100)));
-      upd.run({ cap, now, iv, pct, gid, uid, aid: animal_id });
+      upd.run({ cap, now, iv, pct, gid, uid, aid: animal_id, lo, hi });
     }
-  })();
+  })(); }
 }
 // 某格下一單位成熟的 unix 毫秒（已滿或看門回 0）
 function nextReadyMs(gid, s) {
@@ -222,23 +246,31 @@ function harvest(gid, uid) {
     if (!animalCache.has(id)) animalCache.set(id, animalById(gid, id));
     return animalCache.get(id);
   };
-  db.transaction(() => {
+  // 一樣分段：每段在同一個交易裡「加總 → 入背包 → 歸零」，中途出錯也不會歸零了卻沒入帳
+  const firstAnimal = new Map();   // 產物 → 最小動物編號：分段後訊息順序仍跟整批時一樣（依動物編號）
+  for (const [lo, hi] of slotChunks(gid, uid)) { chunkPause(); db.transaction(() => {
     // 依動物種類在資料庫裡加總就好，不用把十幾萬列讀進來。
     // 腐壞一份一份擲骰，跟「整批一起擲」在統計上完全相同（同機率的二項分佈相加還是二項分佈）。
-    const groups = db.prepare('SELECT animal_id, SUM(pending) n FROM ranch_slots WHERE guild_id=? AND user_id=? AND pending > 0 GROUP BY animal_id').all(gid, uid);
+    const groups = db.prepare('SELECT animal_id, SUM(pending) n FROM ranch_slots WHERE guild_id=? AND user_id=? AND slot >= ? AND slot < ? AND pending > 0 GROUP BY animal_id').all(gid, uid, lo, hi);
     if (!groups.length) return;
     found = true;
+    const chunkGained = new Map();   // 這一段要入背包的量（gained 是全部段的總和，給回傳訊息用）
     for (const g of groups) {
       const a = animalOf(g.animal_id);
       if (!a) continue;
-      let n = g.n || 0;
+      let n = Math.floor(g.n || 0);   // 保險：就算舊資料有小數也只發整數
       if (spoilPct > 0) { const bad = spoilCount(n, spoilPct); spoiled += bad; n -= bad; }
-      if (n > 0) gained.set(a.product_item_id, (gained.get(a.product_item_id) || 0) + n);
+      if (n > 0) {
+        gained.set(a.product_item_id, (gained.get(a.product_item_id) || 0) + n);
+        if (!firstAnimal.has(a.product_item_id) || g.animal_id < firstAnimal.get(a.product_item_id)) firstAnimal.set(a.product_item_id, g.animal_id);
+        chunkGained.set(a.product_item_id, (chunkGained.get(a.product_item_id) || 0) + n);
+      }
     }
-    for (const [itemId, n] of gained) addToBag(gid, uid, itemId, n);
-    db.prepare('UPDATE ranch_slots SET pending=0 WHERE guild_id=? AND user_id=? AND pending > 0').run(gid, uid);
-  })();
+    for (const [itemId, n] of chunkGained) addToBag(gid, uid, itemId, n);
+    db.prepare('UPDATE ranch_slots SET pending=0 WHERE guild_id=? AND user_id=? AND slot >= ? AND slot < ? AND pending > 0').run(gid, uid, lo, hi);
+  })(); }
   if (!found) return { empty: true };
+  { const sorted = [...gained.entries()].sort((x, y) => firstAnimal.get(x[0]) - firstAnimal.get(y[0])); gained.clear(); for (const [k, v] of sorted) gained.set(k, v); }
   bumpAch(gid, uid, 'harvest_count', 1);
   let value = 0;
   const lines = [...gained.entries()].map(([itemId, n]) => {
@@ -419,11 +451,19 @@ function hatchEgg(gid, uid, uname, eggItemId, qty = 1, defId = 0) {
   const n = Math.max(1, Math.min(qty, inv.count, freeSlots.length));
   const readyAt = Date.now() + applySpeed(Math.max(1, def.hatch_minutes) * 60000, speedFor(gid, uid, 'hatch'));
   const put = [];
-  db.transaction(() => {
-    db.prepare('UPDATE gather_inventory SET count = count - ? WHERE guild_id=? AND user_id=? AND item_id=?').run(n, gid, uid, def.egg_item_id);
-    const ins = db.prepare('INSERT INTO ranch_incubator (guild_id,user_id,slot,egg_item_id,animal_id,ready_at) VALUES (?,?,?,?,?,?)');
-    for (let k = 0; k < n; k++) { ins.run(gid, uid, freeSlots[k], def.egg_item_id, def.animal_id, readyAt); put.push(freeSlots[k] + 1); }
-  })();
+  // 分段放蛋：孵化室開到十幾萬格時，整批塞在一個交易裡會握住寫入鎖將近一秒，
+  // 秘書與管家主執行緒要寫資料庫就只能乾等（2026-11-09 實測 112,000 格）。
+  // 每段「扣蛋＋放進孵化室」在同一個交易裡，所以任何時候蛋數和格子都對得上。
+  const ins = db.prepare('INSERT INTO ranch_incubator (guild_id,user_id,slot,egg_item_id,animal_id,ready_at) VALUES (?,?,?,?,?,?)');
+  const dec = db.prepare('UPDATE gather_inventory SET count = count - ? WHERE guild_id=? AND user_id=? AND item_id=?');
+  for (let lo = 0; lo < n; lo += HATCH_CHUNK) {
+    const hi = Math.min(n, lo + HATCH_CHUNK);
+    if (lo > 0) chunkPause();
+    db.transaction(() => {
+      dec.run(hi - lo, gid, uid, def.egg_item_id);
+      for (let k = lo; k < hi; k++) { ins.run(gid, uid, freeSlots[k], def.egg_item_id, def.animal_id, readyAt); put.push(freeSlots[k] + 1); }
+    })();
+  }
   const used = db.prepare('SELECT COUNT(*) n FROM ranch_incubator WHERE guild_id=? AND user_id=?').get(gid, uid).n;
   const short = n < qty ? `\n（你想放 ${qty} 顆，但${inv.count < qty ? '蛋只夠 ' + inv.count + ' 顆' : '只剩 ' + freeSlots.length + ' 格'}）` : '';
   return { embed: new EmbedBuilder().setColor(brandColor()).setTitle('🥚 開始孵化')
@@ -615,28 +655,46 @@ function init(client) {
       try {
         const gid = i.guildId, uid = i.user.id, uname = i.user.username, gc = gcfg(gid);
         const now = Date.now();
-        const ready = db.prepare('SELECT * FROM ranch_incubator WHERE guild_id=? AND user_id=? AND ready_at<=?').all(gid, uid, now);
+        const ready = db.prepare('SELECT slot, animal_id FROM ranch_incubator WHERE guild_id=? AND user_id=? AND ready_at<=?').all(gid, uid, now);
         if (!ready.length) return i.reply({ content: '孵化室裡沒有已經孵好的動物。', flags: MessageFlags.Ephemeral }).catch(() => {});
-        let gained = 0; const tally = new Map();
-        db.transaction(() => {
-          for (const r of ready) {
-            const a = animalById(gid, r.animal_id);
-            const refund = a ? Math.max(1, Math.floor((a.price || 0) * SELL_PCT)) : 1;
-            db.prepare('DELETE FROM ranch_incubator WHERE guild_id=? AND user_id=? AND slot=?').run(gid, uid, r.slot);
-            addCoins(gid, uid, uname, refund, '賣動物', a ? a.name : '動物');
-            gained += refund;
-            const key = a ? `${a.emoji || ''}${a.name}` : '動物';
-            tally.set(key, (tally.get(key) || 0) + 1);
-          }
-        })();
+        let gained = 0, soldN = 0; const tally = new Map();
+        // 一次賣很多（上萬隻）時整包一個交易會把機器人卡住好幾秒：
+        // 先回覆「處理中」，每 HATCH_CHUNK 隻一個交易，段與段之間讓出 event loop。
+        // 每一格都要「刪得到才給錢」：讓出之後同一位玩家再按一次、或同居角色剛好領走，都不能重複給。
+        const big = ready.length > HATCH_CHUNK;
+        if (big) await i.deferUpdate();
+        const sDel = db.prepare('DELETE FROM ranch_incubator WHERE guild_id=? AND user_id=? AND slot=?');
+        const sAnimal = new Map();
+        const sAnimalOf = (id) => { if (!sAnimal.has(id)) sAnimal.set(id, animalById(gid, id)); return sAnimal.get(id); };
+        for (let lo = 0; lo < ready.length; lo += HATCH_CHUNK) {
+          if (lo > 0) await yieldToLoop();
+          db.transaction(() => {
+            // 入帳按「這一段裡同一種動物」合併成一筆：一隻一筆的話十萬隻就是十萬次錢包更新＋十萬行明細
+            const pay = new Map();
+            for (const r of ready.slice(lo, lo + HATCH_CHUNK)) {
+              if (!sDel.run(gid, uid, r.slot).changes) continue;
+              const a = sAnimalOf(r.animal_id);
+              const refund = a ? Math.max(1, Math.floor((a.price || 0) * SELL_PCT)) : 1;
+              const nm = a ? a.name : '動物';
+              const p = pay.get(nm) || { n: 0, sum: 0 };
+              p.n++; p.sum += refund; pay.set(nm, p);
+              gained += refund; soldN++;
+              const key = a ? `${a.emoji || ''}${a.name}` : '動物';
+              tally.set(key, (tally.get(key) || 0) + 1);
+            }
+            for (const [nm, p] of pay) addCoins(gid, uid, uname, p.sum, '賣動物', p.n > 1 ? `${nm} ×${p.n}` : nm);
+          })();
+        }
         const bal = wallet(gid, uid, uname).coins;
-        const embed = new EmbedBuilder().setColor(brandColor()).setTitle(`💰 一次賣掉 ${ready.length} 隻`)
-          .setDescription([...tally.entries()].map(([k, n]) => `${k} ×${n}`).join('\n'))
+        const embed = new EmbedBuilder().setColor(brandColor()).setTitle(`💰 一次賣掉 ${soldN} 隻`)
+          .setDescription([...tally.entries()].map(([k, n]) => `${k} ×${n}`).join('\n').slice(0, 4000) || '這些動物已經不在孵化室了。')
           .setFooter({ text: `共得 ${gained.toLocaleString('en-US')}｜餘額 ${bal.toLocaleString('en-US')} ${gc.currency_name}` });
-        return i.update({ content: '', embeds: [embed], components: [] }).catch(() => {});
+        const done = { content: '', embeds: [embed], components: [] };
+        return (big ? i.editReply(done) : i.update(done)).catch(() => {});
       } catch (e) {
         logError(i.guildId, '一鍵賣出失敗：', e.message);
-        return i.reply({ content: '執行失敗，管理員可到後台的系統錯誤紀錄查看原因。', flags: MessageFlags.Ephemeral }).catch(() => {});
+        const fail = { content: '執行失敗，管理員可到後台的系統錯誤紀錄查看原因。', flags: MessageFlags.Ephemeral };
+        return (i.deferred || i.replied ? i.followUp(fail) : i.reply(fail)).catch(() => {});
       }
     }
     if (i.isStringSelectMenu() && i.customId === 'hatchsell') {
@@ -1057,6 +1115,17 @@ function init(client) {
         const rows = db.prepare('SELECT * FROM ranch_incubator WHERE guild_id=? AND user_id=? ORDER BY slot').all(gid, uid);
         const now = Date.now();
         const hatched = []; const blocked = []; const failed = [];
+        // 孵好的很多（有人孵化室開到十幾萬格）時，一顆一顆領要跑好幾秒：
+        // 先回「處理中」免得超過 Discord 的 3 秒期限，領的過程每 40ms 讓出一次 event loop，
+        // 其他玩家的按鈕與 Discord 心跳才插得進來。
+        const readyN = rows.reduce((n, r) => n + (r.ready_at <= now ? 1 : 0), 0);
+        let hDeferred = false;
+        if (readyN > 500) { await i.deferReply({ flags: MessageFlags.Ephemeral }); hDeferred = true; }
+        const hReply = (payload) => hDeferred ? i.editReply(payload) : reply(payload);
+        let hSince = Date.now();
+        const hDel = db.prepare('DELETE FROM ranch_incubator WHERE guild_id=? AND user_id=? AND slot=?');
+        const hBusy = db.prepare('SELECT 1 FROM ranch_slots WHERE guild_id=? AND user_id=? AND slot=?');
+        const hIns = db.prepare('INSERT INTO ranch_slots (guild_id,user_id,slot,animal_id,pending,last_produce_ms) VALUES (?,?,?,?,0,?)');
         // 牧場空格表只建一次：以前每領一隻都重新掃一次整個牧場，
         // 孵化室 25,000 格 × 牧場 28,000 格 ＝ 七億次比對，`/孵化室` 要跑 67 秒（實測）。
         const ranchMax = effRanchSlots(gid, uid, c);
@@ -1071,6 +1140,7 @@ function init(client) {
         // 先領取已孵化完成的（牧場有空格才放得進去）
         for (const r of rows) {
           if (r.ready_at > now) continue;
+          if (Date.now() - hSince >= 40) { await yieldToLoop(); hSince = Date.now(); }
           const a = animalOfH(r.animal_id);
           if (!a) { db.prepare('DELETE FROM ranch_incubator WHERE guild_id=? AND user_id=? AND slot=?').run(gid, uid, r.slot); continue; }
           // 孵化失敗機率：失敗那顆蛋就沒了。每顆蛋只骰一次（骰完就標記 rolled），
@@ -1085,19 +1155,25 @@ function init(client) {
             db.prepare('UPDATE ranch_incubator SET rolled=1 WHERE guild_id=? AND user_id=? AND slot=?').run(gid, uid, r.slot);
             r.rolled = 1;
           }
-          const slot = nextRanchSlot();
-          if (slot < 0) { blocked.push({ a, slot: r.slot }); continue; }
-          takenRanch.add(slot);
           // 先刪、刪得到才發動物：同居角色的「孵化室照顧」也會領同一格，
           // 先發後刪的話兩邊都會各發一隻出去（刪不到也不會有人發現）。
-          let took = false;
-          db.transaction(() => {
-            took = db.prepare('DELETE FROM ranch_incubator WHERE guild_id=? AND user_id=? AND slot=?')
-              .run(gid, uid, r.slot).changes > 0;
-            if (!took) return;
-            db.prepare('INSERT INTO ranch_slots (guild_id,user_id,slot,animal_id,pending,last_produce_ms) VALUES (?,?,?,?,0,?)')
-              .run(gid, uid, slot, a.id, Date.now());
-          })();
+          // 空格表是一開始建的；中途讓出 event loop 之後，那一格可能已經被別處佔走
+          // （同居角色領取、玩家同時買動物），佔走了就換下一格，不要整個指令失敗。
+          let took = false, slot = -1;
+          for (;;) {
+            slot = nextRanchSlot();
+            if (slot < 0) break;
+            takenRanch.add(slot);
+            let clash = false;
+            db.transaction(() => {
+              if (hBusy.get(gid, uid, slot)) { clash = true; return; }
+              took = hDel.run(gid, uid, r.slot).changes > 0;
+              if (!took) return;
+              hIns.run(gid, uid, slot, a.id, Date.now());
+            })();
+            if (!clash) break;
+          }
+          if (slot < 0) { blocked.push({ a, slot: r.slot }); continue; }
           if (!took) { takenRanch.delete(slot); continue; }
           hatched.push({ a, slot });
         }
@@ -1105,7 +1181,7 @@ function init(client) {
         const remain = db.prepare('SELECT * FROM ranch_incubator WHERE guild_id=? AND user_id=? ORDER BY slot').all(gid, uid);
         const lines = [];
         const hMaxV = Math.max(effHatchSlots(gid, uid, c), remain.length ? remain.reduce((m, x) => Math.max(m, x.slot), 0) + 1 : 0);
-        if (hMaxV <= 0) return await reply({ content: '你還沒有孵化室！用 `/製作` 做「孵化室」開一格才能孵蛋。' });
+        if (hMaxV <= 0) return await hReply({ content: '你還沒有孵化室！用 `/製作` 做「孵化室」開一格才能孵蛋。' });
         // 格子查表＋動物只查一次＋只組畫得下的行數（原本每格 remain.find() 是 O(n²)）
         const byHatchSlot = new Map(remain.map(x => [x.slot, x]));
         const hatchAnimal = new Map();
@@ -1187,7 +1263,7 @@ function init(client) {
               description: `回收 ${Math.max(1, Math.floor((b.a.price || 0) * SELL_PCT))} ${gc.currency_name}`.slice(0, 100),
               value: String(b.slot), emoji: b.a.emoji || '🐾'
             })))) ] : [];
-        return await reply({ embeds: [embed], components: [...sellAllRow, ...sellRow, ...rows2].slice(0, 5) });
+        return await hReply({ embeds: [embed], components: [...sellAllRow, ...sellRow, ...rows2].slice(0, 5) });
       }
     } catch (e) {
       // AggregateError（builders 驗證失敗）的細節在 e.errors 裡，只印 message 會變成
@@ -1205,4 +1281,4 @@ function init(client) {
   console.log('  ↳ 牧場經營模組已載入（養動物/每日產出/收成/偷偷樂/孵化室）');
 }
 
-module.exports = { init, seedRanch, hatchEgg, partnerHarvest, harvest, buyAnimalMulti, sellAnimalsBulk, freeRanchSlot };
+module.exports = { init, seedRanch, hatchEgg, partnerHarvest, harvest, buyAnimalMulti, sellAnimalsBulk, freeRanchSlot, chunkPause, HATCH_CHUNK };
