@@ -252,7 +252,7 @@ function partnerCandidates(gid, uid) {
     `SELECT a.role_id, a.level, a.points, r.name FROM affinity a JOIN wheel_roles r ON r.id=a.role_id
       WHERE a.guild_id=? AND a.user_id=? AND a.level >= ? AND r.enabled=1 AND r.partner_ok=1
         AND a.role_id NOT IN (SELECT role_id FROM home_partners WHERE guild_id=? AND user_id=?)
-      ORDER BY a.points DESC LIMIT 25`).all(gid, uid, need, gid, uid);
+      ORDER BY a.points DESC`).all(gid, uid, need, gid, uid);   // 不設上限：選單會分頁，以前寫死 25 位，後面的人永遠看不到
 }
 
 /** 隨機挑一位「願意跟你同居」的角色：好感度要達標，已經同居的不再抽 */
@@ -442,7 +442,9 @@ function partnerPanel(gid, uid, uname) {
     rows.push(new ActionRowBuilder().addComponents(
       new ButtonBuilder().setCustomId('partnerwork').setLabel('🛠️ 指派工作區域').setStyle(ButtonStyle.Primary),
       new ButtonBuilder().setCustomId('partnerpause').setLabel('⏸️ 暫停自動工作').setStyle(ButtonStyle.Secondary),
-      new ButtonBuilder().setCustomId('partnerlog').setLabel(`📒 同居明細${doneToday ? `（今天 ${doneToday} 筆）` : ''}`).setStyle(ButtonStyle.Secondary)));
+      new ButtonBuilder().setCustomId('partnerlog').setLabel(`📒 同居明細${doneToday ? `（今天 ${doneToday} 筆）` : ''}`).setStyle(ButtonStyle.Secondary),
+      // 搬走另開一個可翻頁的選單：同居人數沒有上限，面板裡一個下拉只放得下 25 位
+      new ButtonBuilder().setCustomId('partneroutmenu').setLabel(`💔 請誰搬走（${list.length} 位）`).setStyle(ButtonStyle.Danger)));
   }
   const cands = partnerCandidates(gid, uid);
   const full = slots <= 0;
@@ -464,7 +466,7 @@ function partnerPanel(gid, uid, uname) {
       // 挑同居對象前先看得到「她擅長什麼」，不用娶回家才知道
       description: `${levelName(gid, x.level)}｜${skillPreview(gid, x.role_id, x.level).replace(/\*\*/g, '').replace(/\n/g, '　')}`.slice(0, 100),
       value: String(x.role_id)
-    })), '選一位請他搬進來', { maxRows: 2 }));
+    })), '選一位請他搬進來', { maxRows: 3 }));
   }
   // 能力由後台指定，玩家沒有選單可挑。這裡順手把資料校正回後台目前的設定：
   // 管理員之後在後台換了某個角色的能力，已經住進來的也會跟著換，不用叫玩家重搬。
@@ -478,15 +480,6 @@ function partnerPanel(gid, uid, uname) {
         p.skill_id = sk.id;
       }
     }
-  }
-  if (list.length && rows.length < 5) {
-    rows.push(new ActionRowBuilder().addComponents(
-      new StringSelectMenuBuilder().setCustomId('partnermoveout').setPlaceholder('請誰搬走？')
-        .addOptions(list.slice(0, 25).map(p => ({
-          label: p.name.slice(0, 100),
-          description: partnerSkillText(p, gid).slice(0, 100),
-          value: String(p.role_id)
-        })))));
   }
   return { embeds: [e], components: rows.slice(0, 5) };
 }
@@ -983,21 +976,41 @@ function init(client) {
           }).catch(() => {});
         }
         // 暫停／恢復：列出同居角色，選了就切換那一位的狀態
-        if (i.isButton() && i.customId === 'partnerpause') {
+        // 暫停選單一樣要能翻頁：同居人數沒有上限，一個下拉只放得下 25 位
+        if (i.isButton() && (i.customId === 'partnerpause' || i.customId.startsWith('partnerpause:'))) {
           const { autoWorkText } = require('./partnerskills');
           const list = partnersOf(gid, uid);
           if (!list.length) return i.reply({ content: '你目前沒有同居角色。', flags: MessageFlags.Ephemeral }).catch(() => {});
-          const menu = new StringSelectMenuBuilder().setCustomId('partnerpausepick')
-            .setPlaceholder('選一位角色來暫停／恢復自動工作')
-            .addOptions(list.slice(0, 25).map(p => ({
-              label: `${p.paused ? '▶️ 恢復' : '⏸️ 暫停'}　${p.name}`.slice(0, 100),
-              description: autoWorkText(gid, p).replace(/\*\*/g, '').slice(0, 100),
-              value: String(p.role_id)
-            })));
-          return i.reply({ content: '⏸️ **暫停自動工作**：暫停後這位角色的工作區域與能力都不會執行，隨時可以恢復。',
-            components: [new ActionRowBuilder().addComponents(menu)], flags: MessageFlags.Ephemeral }).catch(() => {});
+          const PER = 100;
+          const pages = Math.ceil(list.length / PER);
+          const page = Math.min(Math.max(0, parseInt(i.customId.split(':')[1], 10) || 0), pages - 1);
+          const slice = list.slice(page * PER, page * PER + PER);
+          const rowsP = [];
+          for (let k = 0; k < slice.length && rowsP.length < 4; k += 25) {
+            const part = slice.slice(k, k + 25);
+            const from = page * PER + k + 1;
+            rowsP.push(new ActionRowBuilder().addComponents(
+              new StringSelectMenuBuilder().setCustomId(`partnerpausepick:${rowsP.length}`)
+                .setPlaceholder(list.length > 25 ? `選一位暫停／恢復（第 ${from}-${from + part.length - 1} 位）` : '選一位角色來暫停／恢復自動工作')
+                .addOptions(part.map(p => ({
+                  label: `${p.paused ? '▶️ 恢復' : '⏸️ 暫停'}　${p.name}`.slice(0, 100),
+                  description: autoWorkText(gid, p).replace(/\*\*/g, '').slice(0, 100),
+                  value: String(p.role_id)
+                })))));
+          }
+          if (pages > 1) {
+            rowsP.push(new ActionRowBuilder().addComponents(
+              new ButtonBuilder().setCustomId(`partnerpause:${page - 1}`).setLabel('◀ 上一頁').setStyle(ButtonStyle.Secondary).setDisabled(page === 0),
+              new ButtonBuilder().setCustomId(`partnerpause:${page + 1}`).setLabel('下一頁 ▶').setStyle(ButtonStyle.Secondary).setDisabled(page >= pages - 1)));
+          }
+          const payload = {
+            content: '⏸️ **暫停自動工作**：暫停後這位角色的工作區域與能力都不會執行，隨時可以恢復。'
+              + (pages > 1 ? `\n共 ${list.length} 位，第 ${page + 1}／${pages} 頁` : ''),
+            components: rowsP
+          };
+          return (i.customId.includes(':') ? i.update(payload) : i.reply({ ...payload, flags: MessageFlags.Ephemeral })).catch(() => {});
         }
-        if (i.isStringSelectMenu() && i.customId === 'partnerpausepick') {
+        if (i.isStringSelectMenu() && isSelect(i.customId, 'partnerpausepick')) {
           const { togglePaused } = require('./partnerskills');
           const roleId = parseInt(i.values[0], 10);
           const now = togglePaused(gid, uid, roleId);
@@ -1107,7 +1120,40 @@ function init(client) {
           return i.reply({ ...partnerPanel(gid, uid, uname), ...eph }).catch(() => {});
         }
         // 搬走是不可逆的（好感度直接歸零），所以先跳一次確認 —— 手滑點到就分手太傷了
-        if ((i.isStringSelectMenu() && i.customId === 'partnermoveout')
+        // 「請誰搬走」分頁選單：partneroutmenu 或 partneroutmenu:<頁>
+        if (i.isButton() && (i.customId === 'partneroutmenu' || i.customId.startsWith('partneroutmenu:'))) {
+          const all = partnersOf(gid, uid);
+          if (!all.length) return i.reply({ content: '你目前沒有同居角色。', ...eph }).catch(() => {});
+          const PER = 100;
+          const pages = Math.ceil(all.length / PER);
+          const page = Math.min(Math.max(0, parseInt(i.customId.split(':')[1], 10) || 0), pages - 1);
+          const slice = all.slice(page * PER, page * PER + PER);
+          const rowsOut = [];
+          for (let k = 0; k < slice.length && rowsOut.length < 4; k += 25) {
+            const part = slice.slice(k, k + 25);
+            const from = page * PER + k + 1;
+            rowsOut.push(new ActionRowBuilder().addComponents(
+              new StringSelectMenuBuilder().setCustomId(`partnermoveout:${rowsOut.length}`)
+                .setPlaceholder(`請誰搬走？（第 ${from}-${from + part.length - 1} 位）`)
+                .addOptions(part.map(p => ({
+                  label: p.name.slice(0, 100),
+                  description: partnerSkillText(p, gid).replace(/\*\*/g, '').slice(0, 100),
+                  value: String(p.role_id)
+                })))));
+          }
+          if (pages > 1) {
+            rowsOut.push(new ActionRowBuilder().addComponents(
+              new ButtonBuilder().setCustomId(`partneroutmenu:${page - 1}`).setLabel('◀ 上一頁').setStyle(ButtonStyle.Secondary).setDisabled(page === 0),
+              new ButtonBuilder().setCustomId(`partneroutmenu:${page + 1}`).setLabel('下一頁 ▶').setStyle(ButtonStyle.Secondary).setDisabled(page >= pages - 1)));
+          }
+          const payload = {
+            content: `💔 **請誰搬走？**（共 ${all.length} 位同居${pages > 1 ? `，第 ${page + 1}／${pages} 頁` : ''}）\n選了之後會再跟你確認一次，不會直接搬走。`,
+            components: rowsOut
+          };
+          return (i.customId.includes(':') ? i.update(payload) : i.reply({ ...payload, ...eph })).catch(() => {});
+        }
+
+        if ((i.isStringSelectMenu() && isSelect(i.customId, 'partnermoveout'))
             || (i.isButton() && i.customId.startsWith('partnerout:'))) {
           const rid = i.isStringSelectMenu() ? parseInt(i.values[0], 10) : parseInt(i.customId.split(':')[1], 10);
           const role = roleOf(gid, rid);
